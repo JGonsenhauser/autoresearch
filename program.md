@@ -2,6 +2,10 @@
 
 This is an experiment to have the LLM do its own research.
 
+## Notes
+
+This repository was forked from Andrej Karpathy's original autoresearch project and has been configured for Windows without requiring Jupyter kernels.
+
 ## Setup
 
 To set up a new experiment, work with the user to:
