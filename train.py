@@ -17,11 +17,23 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from kernels import get_kernel
+#from kernels import get_kernel
+from flash_attn import flash_attn_func
 cap = torch.cuda.get_device_capability()
 # varunneal's FA3 is Hopper only, use kernels-community on non-Hopper GPUs
-repo = "varunneal/flash-attention-3" if cap == (9, 0) else "kernels-community/flash-attn3"
-fa3 = get_kernel(repo).flash_attn_interface
+# ──────────────────────────────────────────────────────────────
+#   DISABLED: kernels-community / varunneal FA3 loading
+#   (no Windows kernels available → would always fail)
+# ──────────────────────────────────────────────────────────────
+# from kernels import get_kernel
+# cap = torch.cuda.get_device_capability()
+# repo = "varunneal/flash-attention-3" if cap == (9, 0) else "kernels-community/flash-attn3"
+# fa3 = get_kernel(repo).flash_attn_interface
+
+# Use the installed flash-attn 2.8.3 package instead
+from flash_attn import flash_attn_func
+#repo = "varunneal/flash-attention-3" if cap == (9, 0) else "kernels-community/flash-attn3"
+#fa3 = get_kernel(repo).flash_attn_interface
 
 from prepare import MAX_SEQ_LEN, TIME_BUDGET, Tokenizer, make_dataloader, evaluate_bpb
 
@@ -81,16 +93,31 @@ class CausalSelfAttention(nn.Module):
         v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
 
         # Value residual (ResFormer): mix in value embedding with input-dependent gate per head
-        if ve is not None:
-            ve = ve.view(B, T, self.n_kv_head, self.head_dim)
-            gate = 2 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))
-            v = v + gate.unsqueeze(-1) * ve
+        #if ve is not None:
+        #    ve = ve.view(B, T, self.n_kv_head, self.head_dim)
+        #    gate = 2 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))
+        #    v = v + gate.unsqueeze(-1) * ve
+        ve = ve.view(B, T, self.n_kv_head, self.head_dim)
+        #gate = 2 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels])) if self.ve_gate is not None else torch.ones_like(v[..., :1])
+        gate = 2 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels])) if self.ve_gate is not None else torch.ones(B, T, self.n_kv_head, device=x.device, dtype=x.dtype)
+        v = v + gate.unsqueeze(-1) * ve   # when ve=0, this adds nothing
 
         cos, sin = cos_sin
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
         q, k = norm(q), norm(k)
 
-        y = fa3.flash_attn_func(q, k, v, causal=True, window_size=window_size)
+        #y = fa3.flash_attn_func(q, k, v, causal=True, window_size=window_size)
+        #y = y.contiguous().view(B, T, -1)
+        #y = self.c_proj(y)
+        #return y
+        y = flash_attn_func(
+            q,
+            k,
+            v,
+            softmax_scale=None,
+            causal=True,
+            window_size=window_size
+        )
         y = y.contiguous().view(B, T, -1)
         y = self.c_proj(y)
         return y
@@ -275,7 +302,13 @@ class GPT(nn.Module):
         x0 = x
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
-            ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
+            #ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
+            if str(i) in self.value_embeds:
+                ve = self.value_embeds[str(i)](idx)
+            else:
+                head_dim = self.config.n_embd // self.config.n_head
+                kv_dim = self.config.n_kv_head * head_dim
+                ve = torch.zeros(B, T, kv_dim, device=x.device, dtype=x.dtype)
             x = block(x, ve, cos_sin, self.window_sizes[i])
         x = norm(x)
 
@@ -302,7 +335,7 @@ polar_express_coeffs = [
     (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
 ]
 
-@torch.compile(dynamic=False, fullgraph=True)
+#@torch.compile(dynamic=False, fullgraph=True)  # disabled: Triton not available on Windows
 def adamw_step_fused(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t):
     p.mul_(1 - lr_t * wd_t)
     exp_avg.lerp_(grad, 1 - beta1_t)
@@ -313,7 +346,7 @@ def adamw_step_fused(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_
     step_size = lr_t / bias1
     p.add_(exp_avg / denom, alpha=-step_size)
 
-@torch.compile(dynamic=False, fullgraph=True)
+#@torch.compile(dynamic=False, fullgraph=True)  # disabled: Triton not available on Windows
 def muon_step_fused(stacked_grads, stacked_params, momentum_buffer, second_momentum_buffer,
                     momentum_t, lr_t, wd_t, beta2_t, ns_steps, red_dim):
     # Nesterov momentum
@@ -436,9 +469,9 @@ WINDOW_PATTERN = "SSSL" # sliding window pattern: L=full, S=half context
 
 # Optimization
 TOTAL_BATCH_SIZE = 2**19 # ~524K tokens per optimizer step
-EMBEDDING_LR = 0.6      # learning rate for token embeddings (Adam)
-UNEMBEDDING_LR = 0.004  # learning rate for lm_head (Adam)
-MATRIX_LR = 0.04        # learning rate for matrix parameters (Muon)
+EMBEDDING_LR = 0.3      # learning rate for token embeddings (Adam) [halved from 0.6]
+UNEMBEDDING_LR = 0.002  # learning rate for lm_head (Adam) [halved from 0.004]
+MATRIX_LR = 0.02        # learning rate for matrix parameters (Muon) [halved from 0.04]
 SCALAR_LR = 0.5         # learning rate for per-layer scalars (Adam)
 WEIGHT_DECAY = 0.2      # cautious weight decay for Muon
 ADAM_BETAS = (0.8, 0.95) # Adam beta1, beta2
@@ -448,7 +481,7 @@ FINAL_LR_FRAC = 0.0     # final LR as fraction of initial
 
 # Model size
 DEPTH = 8               # number of transformer layers
-DEVICE_BATCH_SIZE = 128  # per-device batch size (reduce if OOM)
+DEVICE_BATCH_SIZE = 32   # per-device batch size (reduce if OOM)
 
 # ---------------------------------------------------------------------------
 # Setup: tokenizer, model, optimizer, dataloader
@@ -505,7 +538,7 @@ optimizer = model.setup_optimizer(
     weight_decay=WEIGHT_DECAY,
 )
 
-model = torch.compile(model, dynamic=False)
+#model = torch.compile(model, dynamic=False)
 
 train_loader = make_dataloader(tokenizer, DEVICE_BATCH_SIZE, MAX_SEQ_LEN, "train")
 x, y, epoch = next(train_loader)  # prefetch first batch
